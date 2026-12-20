@@ -66,5 +66,24 @@
 		"dependencies": [
 			"ysm_utils"
 		]
+	},
+	"community_mcp": {
+		"title": "Blockbench MCP 社区版",
+		"author": "DanielFQZ",
+		"description": "通过本机 MCP 服务让 AI 客户端查看模型和预览图，自动连接并编辑模型、纹理、UV 和骨骼动画。",
+		"icon": "hub",
+		"version": "1.0.0",
+		"variant": "desktop",
+		"min_version": "5.4.32",
+		"tags": [
+			"MCP",
+			"Modeling",
+			"Animation"
+		],
+		"new_repository_format": true,
+		"has_changelog": true,
+		"creation_date": "2026-12-20",
+		"repository": "https://github.com/TT432/blockbench-plugins",
+		"bug_tracker": "https://github.com/TT432/blockbench-plugins/issues"
 	}
 }
