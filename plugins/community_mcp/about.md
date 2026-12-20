@@ -34,3 +34,4 @@ http_headers = { Authorization = "Bearer 替换为本机令牌" }
 插件只接受带令牌的本机客户端请求，拒绝带 Origin 的浏览器请求。支持带 Content-Length 的 JSON POST，单次请求体上限为 256 KiB。服务不提供脚本执行或任意文件读写工具。请在 Blockbench 中检查并保存模型。
 
 桌面端工作方式参考 [Blockbench MCP](https://github.com/jasonjgardner/blockbench-mcp-plugin)，针对社区版的插件权限和发布规范独立实现。
+
