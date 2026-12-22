@@ -48,6 +48,9 @@
 				if (schema.enum) check(schema.enum.includes(value), error);
 				if (schema.pattern) check(new RegExp(schema.pattern).test(value), error);
 				break;
+			case 'boolean':
+				check(typeof value === 'boolean', error);
+				break;
 			case 'integer':
 				check(Number.isInteger(value), error);
 				// fall through
@@ -271,6 +274,282 @@
 		});
 	});
 
+	// Panel operations use Community's own recorder. Only accept references to local
+	// steps, never paths, scripts, form data or client-supplied action sequences.
+	const macroIndex = num(0, 1000000, 'integer');
+	const macroProject = {...id, description: 'Active project UUID from get_project.'};
+	const macroRevision = {...str(64), description: 'Revision returned by inspect_macro. Refresh after changes.'};
+	const macroSource = {index: {...macroIndex, description: 'Zero-based library index. Omit for the panel.'}};
+	const macroActions = ['select_all', 'unselect_all', 'toggle_visibility', 'create_texture', 'mirror_group_sides'];
+	let macroJob, macroSequence = Date.now();
+
+	function recorder() {
+		const r = window.MacroRecorder;
+		check(r && typeof r.play === 'function' && Array.isArray(r.steps), 'Community MacroRecorder unavailable.');
+		check(Settings.get('community_macro_recorder'), 'Enable Macro Recording in Community settings.');
+		return r;
+	}
+	function macroLibrary(r) {
+		check(Settings.get('community_macro_library') && Array.isArray(r.library), 'Enable the Community macro library.');
+		return r.library;
+	}
+	function macroBusy() {
+		return macroJob?.status === 'running' || macroJob?.status === 'stopping';
+	}
+	function idleRecorder(project) {
+		const r = recorder();
+		check(Project?.uuid === project, 'Active tab changed. Refresh get_project.');
+		check(!r.recording && !r.playing && !macroBusy(), 'Stop the current recording or playback first.');
+		return r;
+	}
+	function macroName(value) {
+		return String(value || 'macro').split(/[\\/]/).pop().slice(0, 160);
+	}
+	function macroState() {
+		const r = window.MacroRecorder;
+		const available = !!r && typeof r.play === 'function' && Array.isArray(r.steps);
+		const enabled = available && !!Settings.get('community_macro_recorder');
+		const state = {available, enabled, library_enabled: enabled && !!Settings.get('community_macro_library'),
+			project: Project?.uuid || null, last_run: macroJob ? {...macroJob} : null};
+		if (!enabled) return state;
+		return {...state, name: macroName(r.macro_name), recording: !!r.recording, playing: !!r.playing,
+			step: r.step_index, steps: r.steps.length, can_undo: !!r.panel_history?.length,
+			library_size: state.library_enabled ? r.library?.length : 0, log_count: r.log?.length || 0};
+	}
+	function macroData(r, {index, revision}) {
+		const entry = index === undefined ? {name: r.macro_name, steps: r.steps} : macroLibrary(r)[index];
+		check(Array.isArray(entry?.steps), 'Unknown macro. List macros again.');
+		const digest = require('crypto').createHash('sha256').update(JSON.stringify([entry.name, entry.steps])).digest('hex');
+		if (revision !== undefined) check(digest === revision, 'Macro changed. Inspect it again.');
+		return {name: macroName(entry.name), revision: digest, steps: entry.steps};
+	}
+	function macroStepIssue(step) {
+		if (!step || step.path || step.component_state || (step.value !== undefined && typeof step.value !== 'boolean')) return 'Unsupported or file-producing step';
+		if (step.type !== 'action' && (step.form || step.dialog_id)) return 'Unexpected form';
+		if (step.type === 'mode') return ['edit', 'paint', 'animate'].includes(step.id) && Modes.options[step.id] ? null : 'Unsupported mode';
+		if (step.type === 'texture_delete') return Array.isArray(step.textures) && step.textures.length &&
+			step.textures.length <= 32 && step.textures.every(t => typeof t === 'string' && t.length > 0 && t.length <= 160 && !/[\\/]/.test(t)) ? null : 'Invalid texture deletion';
+		if (step.type !== 'action' || !macroActions.includes(step.id)) return 'Unsupported action';
+		if (!BarItems[step.id]) return 'Action unavailable';
+		const dialogId = {create_texture: 'add_bitmap', mirror_group_sides: 'mirror_group_sides'}[step.id];
+		if (dialogId ? step.dialog_id !== dialogId || !step.form || typeof step.form !== 'object' || Array.isArray(step.form) : step.form || step.dialog_id) return 'Unexpected or missing recorded form';
+		return null;
+	}
+	function needsNames(step) {
+		return !step.selection?.all && !!(step.selection?.groups?.length || step.selection?.elements?.length);
+	}
+	tool('get_macro_state', 'Inspect recording, native playback and latest MCP run. Poll after play_macro; never retry a running job.', obj({}), false, macroState);
+	tool('list_macros', 'List the local Community macro library. Indices are zero-based. No file paths.',
+		obj(page), false, args => {
+			const library = macroLibrary(recorder());
+			return slice(library, args, (entry, i) => ({index: (args.offset || 0) + i, name: macroName(entry.name), steps: entry.steps.length}));
+		});
+	tool('inspect_macro', 'Review a panel or library macro before running. Reports step types, named selections, blocked steps and delete targets without exposing forms or paths.',
+		obj({...macroSource, ...page}), false, args => {
+			const {name, revision, steps} = macroData(recorder(), args);
+			return {name, revision, ...slice(steps, args, (step, i) => ({
+				index: (args.offset || 0) + i, type: macroName(step?.type || 'unknown'), action: step?.id ? macroName(step.id) : null, blocked: macroStepIssue(step),
+				selection: step?.selection?.all ? 'all' : step && needsNames(step) ? 'named' : 'none',
+				...(step?.type === 'texture_delete' && Array.isArray(step.textures) ?
+					{delete_textures: step.textures.slice(0, 32).map(macroName), delete_count: step.textures.length} : {})
+			}))};
+		});
+	tool('select_macro', 'Load a library entry into the panel, preserving the previous steps in panel undo. Does not play.',
+		obj({project: macroProject, index: macroIndex, revision: macroRevision}, ['project', 'index', 'revision']), true, args => {
+			const r = idleRecorder(args.project);
+			macroData(r, args);
+			r.selectLibrary(args.index);
+			return macroState();
+		});
+	tool('record_macro', 'Start appending native UI actions or stop recording. Direct MCP model edits are not toolbar actions.',
+		obj({project: macroProject, operation: choice('start', 'stop')}, ['project', 'operation']), true, args => {
+			const r = recorder();
+			check(Project?.uuid === args.project, 'Active tab changed.');
+			if (args.operation === 'start') {
+				idleRecorder(args.project).start();
+				check(r.recording, 'Recording did not start.');
+			} else {
+				check(r.recording, 'Not recording.');
+				r.stop();
+			}
+			return macroState();
+		});
+	tool('record_macro_action', 'While recording, trigger one supported native toolbar action. Complete any form in Community.',
+		obj({project: macroProject, action: choice(...macroActions)}, ['project', 'action']), true, args => {
+			const r = recorder();
+			check(Project?.uuid === args.project && r.recording && !r.playing, 'Start recording on this project first.');
+			const item = BarItems[args.action];
+			check(item && Condition(item.condition), 'Action unavailable in the current mode.');
+			const count = r.steps.length;
+			item.trigger();
+			return {...macroState(), appended: r.steps.length - count, dialog_open: !!Dialog.open};
+		});
+	tool('edit_macro_steps', 'Edit the panel only. Move up/down or remove by zero-based step, clear, or undo a panel change. Does not edit the saved macro.',
+		obj({project: macroProject, revision: macroRevision, operation: choice('up', 'down', 'remove', 'clear', 'undo'), step: macroIndex},
+			['project', 'revision', 'operation']), true, args => {
+			const r = idleRecorder(args.project);
+			macroData(r, {revision: args.revision});
+			const {operation, step} = args;
+			if (operation === 'undo') {
+				check(r.panel_history?.length, 'No panel history.');
+				r.undoPanel();
+			} else if (operation === 'clear') {
+				check(r.steps.length, 'Panel empty.');
+				r.clear();
+			} else {
+				check(step < r.steps.length, 'Invalid step.');
+				if (operation === 'remove') r.removeStep(step);
+				else {
+					const delta = operation === 'up' ? -1 : 1;
+					check(step + delta >= 0 && step + delta < r.steps.length, 'Cannot move past the end.');
+					r.moveStep(step, delta);
+				}
+			}
+			r.selected_library = -1;
+			r.changed();
+			return macroState();
+		});
+
+	// Replay a private snapshot via the native play loop (including its waits,
+	// selection, undo and dialog handling). Do not replace global methods or
+	// rewrite stored steps. The proxy forwards playback state to the real panel.
+	function prepareSteps(steps, args) {
+		check(steps.length && steps.length <= 512, 'Choose a macro with 1–512 steps.');
+		let afterSelectAll = false;
+		return steps.map((raw, i) => {
+			const issue = macroStepIssue(raw);
+			check(!issue, 'Step ' + i + ': ' + issue + '. Use the native panel for this macro.');
+			const step = JSON.parse(JSON.stringify(raw));
+			if (step.type === 'texture_delete') {
+				check(args.allow_texture_delete === true, 'Review delete targets and explicitly allow texture deletion.');
+			}
+			// Legacy select-all recordings stored every original node name.
+			if (args.selection === 'after_select_all' && afterSelectAll && needsNames(step) &&
+				['toggle_visibility', 'create_texture'].includes(step.id)) {
+				step.selection = {all: true, groups: [], elements: []};
+			}
+			if (step.id !== 'toggle_visibility') afterSelectAll = step.type === 'action' && step.id === 'select_all';
+			return step;
+		});
+	}
+	function checkNames(step, i) {
+		if (!needsNames(step)) return;
+		const groups = new Set(Group.all.map(g => g.name));
+		const elements = new Set(Outliner.elements.map(e => e.type + ':' + e.name));
+		const found = (step.selection.groups || []).every(n => groups.has(n)) &&
+			(step.selection.elements || []).every(e => groups.has(e.name) || elements.has(e.type + ':' + e.name));
+		check(found, 'Step ' + i + ': named selection not found. Check the project or legacy select-all setting.');
+	}
+	class MacroError extends Error {}
+	function ensurePlayback(test, message) {
+		if (!test) throw new MacroError(message);
+	}
+	async function runPanel(r, steps, job) {
+		const project = Project;
+		const cancel = () => {
+			job.status = 'stopping';
+			if (r.playing) r.cancelPlayback();
+		};
+		const switched = Blockbench.on('select_project', cancel);
+		let created = false;
+		const guard = () => {
+			ensurePlayback(Project === project && !Dialog.open && !Undo.current_save, 'Tab, dialog or active edit changed.');
+			ensurePlayback(!disabled && Settings.get('community_macro_recorder'), 'Playback disabled.');
+		};
+		async function runStep(step) {
+			if (job.status === 'stopping' || r.cancel_requested) return;
+			guard();
+			const i = r.step_index;
+			job.step = i;
+			checkNames(step, i);
+			ensurePlayback(!macroStepIssue(step), 'Action no longer available.');
+			if (step.type === 'texture_delete') {
+				const targets = new Set(), existing = [];
+				for (const n of step.textures) {
+					const match = Texture.all.filter(t => t.name === n && !r.run_created_textures.has(t.uuid));
+					ensurePlayback(match.length <= 1 && !targets.has(n), 'Ambiguous texture deletion. Use the panel.');
+					targets.add(n);
+					if (match.length) existing.push(n);
+				}
+				if (created) ensurePlayback(Texture.all.some(t => r.run_created_textures.has(t.uuid)), 'New texture missing. Deletion stopped.');
+				// A new blank project often has no old texture. Preserve this run's
+				// creations and allow the following mirror step to proceed.
+				job.missing_textures += step.textures.length - existing.length;
+				if (!existing.length) {
+					job.skipped++;
+					return;
+				}
+				step.textures = existing;
+			}
+			const count = r.run_created_textures.size;
+			await r.runStep(step);
+			if (r.cancel_requested || job.status === 'stopping') return;
+			guard();
+			// Native playback logs skipped actions instead of rejecting the promise.
+			// Never let a failed creation fall through to deletion of the old texture.
+			ensurePlayback(!r.log.length, 'Step was skipped or reported a warning. Inspect the panel log before continuing.');
+			if (step.type === 'action' && step.id === 'create_texture') {
+				ensurePlayback(r.run_created_textures.size > count, 'Texture creation did not complete.');
+				created = true;
+			}
+			job.completed++;
+		}
+		const playback = new Proxy(r, {
+			get(target, key) {
+				if (key === 'steps') return steps;
+				if (key === 'runStep') return runStep;
+				const value = target[key];
+				return typeof value === 'function' ? value.bind(target) : value;
+			}
+		});
+		try {
+			guard();
+			await r.play.call(playback);
+			if (r.cancel_requested) job.status = 'stopping';
+			if (job.status === 'running') ensurePlayback(job.completed + job.skipped === job.total, 'Playback ended early.');
+		} finally {
+			switched?.delete();
+		}
+	}
+	const playbackOptions = {
+		project: macroProject, revision: macroRevision, ...macroSource,
+		selection: {...choice('recorded', 'after_select_all'), description: 'Default recorded. Opt in only for old select_all → visibility → create_texture macros recorded on another model.'},
+		allow_texture_delete: {type: 'boolean', description: 'Set true only after reviewing the recorded texture deletion targets.'}
+	};
+	tool('play_macro', 'Replay a reviewed panel or library macro once on this project. Library replay leaves panel steps intact. Poll get_macro_state for completion. Earlier steps may already have applied on failure.',
+		obj(playbackOptions, ['project', 'revision']), true, args => {
+			const r = idleRecorder(args.project);
+			const {name, steps} = macroData(r, args);
+			const snapshot = prepareSteps(steps, args);
+			snapshot.forEach(checkNames);
+			const job = {run: ++macroSequence, name, project: args.project, status: 'running', completed: 0, skipped: 0, missing_textures: 0, total: snapshot.length, step: -1};
+			macroJob = job;
+			// Texture generation can outlive the HTTP request; return a receipt.
+			runPanel(r, snapshot, job).then(() => {
+				job.status = job.status === 'stopping' ? 'cancelled' : 'finished';
+			}, err => {
+				job.status = 'failed';
+				job.error = err instanceof MacroError ? err.message : 'Playback interrupted. Inspect the macro panel.';
+			});
+			return {...job};
+		});
+	tool('stop_macro', 'Request cancellation after the current playback step. No rollback. Can be used while a dialog is open.',
+		obj({run: num(1, Number.MAX_SAFE_INTEGER, 'integer')}, ['run']), true, ({run}) => {
+			check(macroBusy() && macroJob.run === run, 'No matching active MCP playback.');
+			macroJob.status = 'stopping';
+			const r = window.MacroRecorder;
+			if (r?.playing && !r.cancel_requested) r.cancelPlayback();
+			return macroState();
+		});
+	tool('macro_file_dialog', 'Open the native load or save dialog. The user chooses a file in Community. Inspect the panel afterwards to verify the result.',
+		obj({project: macroProject, operation: choice('load', 'save')}, ['project', 'operation']), true, args => {
+			const r = idleRecorder(args.project);
+			if (args.operation === 'save') check(r.steps.length, 'Panel empty.');
+			if (args.operation === 'load') r.load();
+			else r.save();
+			return {requested: args.operation, verify: 'Check the native file dialog and inspect_macro. This is not a completion receipt.'};
+		});
+
 	// 无状态 Streamable HTTP。每个 POST 一条 JSON-RPC 消息，无需常驻事件流。
 	const resource = {uri: 'blockbench://project/active', name: 'Active project', mimeType: 'application/json'};
 	const failure = (id, code, message) => ({jsonrpc: '2.0', id, error: {code, message}});
@@ -286,7 +565,7 @@
 		switch (method) {
 			case 'initialize':
 				return ok({protocolVersion: versions.includes(params.protocolVersion) ? params.protocolVersion : versions[0],
-					serverInfo: {name: 'blockbench-community', version: '1.0.0'},
+					serverInfo: {name: 'blockbench-community', version: '1.1.0'},
 					capabilities: {tools: {}, resources: {}},
 					instructions: 'Use get_project first. Operations apply to the active tab. Refresh IDs when switching projects.'});
 			case 'ping': return ok({});
@@ -303,8 +582,9 @@
 				try {
 					const args = params.arguments === undefined ? {} : params.arguments;
 					validate(tool.spec.inputSchema, args);
-					if (params.name !== 'get_project' && params.name !== 'create_project') check(Project, 'Open a project first.');
-					if (tool.write) {
+					if (!['get_project', 'create_project', 'get_macro_state', 'list_macros', 'inspect_macro', 'stop_macro'].includes(params.name)) check(Project, 'Open a project first.');
+					if (tool.write && params.name !== 'stop_macro') {
+						check(!macroBusy() && !window.MacroRecorder?.playing, 'Wait for macro playback or stop it first.');
 						check(!Project || !Undo.current_save, 'Finish the current edit first.');
 						check(!Dialog.open, 'Close the open dialog before editing.');
 					}
@@ -392,6 +672,10 @@
 	}
 
 	function stop() {
+		if (macroBusy()) {
+			macroJob.status = 'stopping';
+			if (window.MacroRecorder?.playing) window.MacroRecorder.cancelPlayback();
+		}
 		const previous = service;
 		service = null;
 		previous?.server.close();
@@ -488,9 +772,9 @@
 	BBPlugin.register('community_mcp', {
 		title: 'Blockbench MCP 社区版',
 		author: 'DanielFQZ',
-		description: '通过本机 MCP 服务让 AI 客户端查看模型和预览图，自动连接并编辑模型、纹理、UV 和骨骼动画。',
+		description: '通过本机 MCP 查看与编辑模型、纹理、UV 和骨骼动画，操作社区版宏录制面板与宏库。',
 		icon: 'hub',
-		version: '1.0.0',
+		version: '1.1.0',
 		variant: 'desktop',
 		min_version: '5.4.32',
 		tags: ['MCP', 'Modeling', 'Animation'],
